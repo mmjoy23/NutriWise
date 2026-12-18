@@ -1,0 +1,3 @@
+nutrient,unit,min_daily,max_daily
+nutrient_a_g,g,10.0,50.0
+nutrient_b_mg,mg,2.0,

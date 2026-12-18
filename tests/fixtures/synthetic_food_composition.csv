@@ -1,0 +1,4 @@
+food_id,food_name,state,basis_unit,edible_portion,nutrient_a_g,nutrient_b_mg
+TEST_FOOD_1,Synthetic Test Item 1 (test-only),raw,100g,0.9,10.0,
+TEST_FOOD_1,Synthetic Test Item 1 (test-only),cooked,100g,1.0,8.5,2.0
+TEST_FOOD_2,Synthetic Test Item 2 (test-only),raw,bundle,,5.0,1.5

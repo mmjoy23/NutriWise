@@ -1,0 +1,4 @@
+food_id,state,price_bdt,unit,unit_quantity
+TEST_FOOD_1,raw,100.0,kg,1.0
+TEST_FOOD_1,cooked,120.0,g,500.0
+TEST_FOOD_2,raw,50.0,bundle,1.0

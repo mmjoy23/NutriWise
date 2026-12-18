@@ -1,0 +1,11 @@
+# Core data & optimization
+pandas
+numpy
+pulp
+
+# API
+fastapi
+uvicorn
+
+# Testing
+pytest

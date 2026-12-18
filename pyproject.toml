@@ -1,0 +1,10 @@
+[project]
+name = "nutriwise"
+version = "0.1.0"
+description = "Budget-Based Nutritional Food Basket Optimization Using LP, Genetic Algorithm and Simulated Annealing"
+requires-python = ">=3.11"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-v"
