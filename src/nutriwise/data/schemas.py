@@ -11,7 +11,7 @@ from dataclasses import dataclass
 
 @dataclass(frozen=True)
 class CsvSchema:
-    """Simple schema descriptor for a CSV dataset."""
+    """Schema descriptor that drives structural, string, and numeric validation."""
 
     name: str
     required_columns: tuple[str, ...]
@@ -19,6 +19,26 @@ class CsvSchema:
     numeric_columns: tuple[str, ...]
     non_negative_columns: tuple[str, ...] = ()
     strictly_positive_columns: tuple[str, ...] = ()
+    required_string_columns: tuple[str, ...] = ()
+    nullable_numeric_columns: tuple[str, ...] = ()
+    upper_bounded_columns: tuple[tuple[str, float], ...] = ()
+    metadata_columns: tuple[str, ...] = ()
+
+
+# Optional descriptive/provenance text columns in food composition datasets.
+# These columns are preserved as metadata and never coerced as nutrient numbers.
+FOOD_COMPOSITION_METADATA_COLUMNS: tuple[str, ...] = (
+    "food_group",
+    "category",
+    "local_name",
+    "scientific_name",
+    "region",
+    "source",
+    "citation",
+    "notes",
+    "remarks",
+    "data_quality",
+)
 
 
 # Distinguishable food preparation states
@@ -54,6 +74,10 @@ FOOD_COMPOSITION_SCHEMA = CsvSchema(
     numeric_columns=("edible_portion",),
     non_negative_columns=(),
     strictly_positive_columns=("edible_portion",),
+    required_string_columns=("food_id", "food_name", "basis_unit"),
+    nullable_numeric_columns=("edible_portion",),
+    upper_bounded_columns=(("edible_portion", 1.0),),
+    metadata_columns=FOOD_COMPOSITION_METADATA_COLUMNS,
 )
 
 MARKET_PRICE_SCHEMA = CsvSchema(
@@ -63,6 +87,8 @@ MARKET_PRICE_SCHEMA = CsvSchema(
     numeric_columns=("price_bdt", "unit_quantity"),
     non_negative_columns=("price_bdt",),
     strictly_positive_columns=("unit_quantity",),
+    required_string_columns=("food_id", "unit"),
+    nullable_numeric_columns=(),
 )
 
 NUTRIENT_REQUIREMENT_SCHEMA = CsvSchema(
@@ -72,4 +98,6 @@ NUTRIENT_REQUIREMENT_SCHEMA = CsvSchema(
     numeric_columns=("min_daily", "max_daily"),
     non_negative_columns=("min_daily", "max_daily"),
     strictly_positive_columns=(),
+    required_string_columns=("nutrient", "unit"),
+    nullable_numeric_columns=("min_daily", "max_daily"),
 )

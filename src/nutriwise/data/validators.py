@@ -8,6 +8,9 @@ Important design rules:
 
 from __future__ import annotations
 
+from collections.abc import Collection
+
+import numpy as np
 import pandas as pd
 
 from .schemas import (
@@ -34,6 +37,44 @@ def _normalize_text(value: object) -> str:
     return str(value).strip().lower()
 
 
+def _is_missing_or_blank(value: object) -> bool:
+    return bool(pd.isna(value)) or not str(value).strip()
+
+
+def _normalize_key_value(column: str, value: object) -> str | None:
+    if _is_missing_or_blank(value):
+        return None
+    if column in {"state", "nutrient"}:
+        return _normalize_text(value)
+    return str(value).strip()
+
+
+def _duplicate_column_names(df: pd.DataFrame) -> list[str]:
+    return list(dict.fromkeys(str(col) for col in df.columns[df.columns.duplicated()]))
+
+
+def _has_duplicate_column(df: pd.DataFrame, column: str) -> bool:
+    return int((df.columns == column).sum()) > 1
+
+
+def _boolean_mask(series: pd.Series) -> pd.Series:
+    if pd.api.types.is_bool_dtype(series):
+        return series.notna()
+    if series.dtype == object:
+        return series.map(lambda v: isinstance(v, (bool, np.bool_))).astype(bool)
+    return pd.Series(False, index=series.index, dtype=bool)
+
+
+def _extract_finite_numeric(series: pd.Series) -> pd.Series:
+    """Coerce valid non-boolean finite numbers; turn invalid, boolean, or non-finite entries into NaN."""
+    if pd.api.types.is_bool_dtype(series):
+        return pd.Series(np.nan, index=series.index, dtype=float)
+    bool_mask = _boolean_mask(series)
+    sanitized = series.mask(bool_mask, np.nan) if bool_mask.any() else series
+    coerced = pd.to_numeric(sanitized, errors="coerce")
+    return coerced.where(np.isfinite(coerced), np.nan)
+
+
 def validate_required_columns(df: pd.DataFrame, schema: CsvSchema) -> list[str]:
     """Check that all required columns exist in the DataFrame."""
     missing = [col for col in schema.required_columns if col not in df.columns]
@@ -42,13 +83,46 @@ def validate_required_columns(df: pd.DataFrame, schema: CsvSchema) -> list[str]:
     return []
 
 
+def validate_required_string_columns(df: pd.DataFrame, schema: CsvSchema) -> list[str]:
+    """Reject missing or whitespace-only values in schema-declared required string columns."""
+    errors: list[str] = []
+    for col in schema.required_string_columns:
+        if col not in df.columns or _has_duplicate_column(df, col):
+            continue
+        for idx, value in df[col].items():
+            if _is_missing_or_blank(value):
+                errors.append(f"[{schema.name}] Row {idx}: missing or blank '{col}'.")
+    return errors
+
+
 def validate_no_duplicates(df: pd.DataFrame, schema: CsvSchema) -> list[str]:
-    """Check for duplicate rows based on the schema's key columns."""
-    if not all(col in df.columns for col in schema.key_columns):
+    """Check for duplicate rows using normalized schema key columns.
+
+    Key normalization strips whitespace for identifier columns (e.g. ``food_id``)
+    and strips + lowercases ``state`` and ``nutrient`` to match cross-table joins.
+    Rows with missing or blank key values are skipped here because they are reported
+    separately by string/state validation.
+    """
+    if not all(
+        col in df.columns and not _has_duplicate_column(df, col) for col in schema.key_columns
+    ):
         return []
-    duplicated_mask = df.duplicated(subset=list(schema.key_columns), keep=False)
+
+    normalized = pd.DataFrame(
+        {
+            col: df[col].map(lambda val, c=col: _normalize_key_value(c, val))
+            for col in schema.key_columns
+        },
+        index=df.index,
+    )
+    complete_mask = normalized.notna().all(axis=1)
+    complete_keys = normalized.loc[complete_mask]
+    if complete_keys.empty:
+        return []
+
+    duplicated_mask = complete_keys.duplicated(subset=list(schema.key_columns), keep=False)
     if duplicated_mask.any():
-        keys = df.loc[duplicated_mask, list(schema.key_columns)].drop_duplicates()
+        keys = complete_keys.loc[duplicated_mask].drop_duplicates()
         formatted = ", ".join(str(tuple(row)) for row in keys.itertuples(index=False, name=None))
         return [f"[{schema.name}] Duplicate identifier(s) for {schema.key_columns}: {formatted}"]
     return []
@@ -56,11 +130,11 @@ def validate_no_duplicates(df: pd.DataFrame, schema: CsvSchema) -> list[str]:
 
 def validate_food_states(df: pd.DataFrame, schema: CsvSchema) -> list[str]:
     """Ensure food state values are present and distinguish raw vs cooked."""
-    if "state" not in df.columns:
+    if "state" not in df.columns or _has_duplicate_column(df, "state"):
         return []
     errors: list[str] = []
     for idx, raw_state in df["state"].items():
-        if pd.isna(raw_state) or not str(raw_state).strip():
+        if _is_missing_or_blank(raw_state):
             errors.append(f"[{schema.name}] Row {idx}: missing food 'state'.")
         elif _normalize_text(raw_state) not in ALLOWED_FOOD_STATES:
             errors.append(
@@ -77,74 +151,155 @@ def validate_numeric_column(
     *,
     allow_negative: bool = True,
     must_be_positive: bool = False,
+    allow_missing: bool = True,
+    max_value: float | None = None,
 ) -> list[str]:
-    """Validate that non-missing values in a column are numeric and in range.
+    """Validate that values in a column are finite, non-boolean numbers within bounds.
 
-    Missing values (NaN/blank) are intentionally preserved and NOT converted to 0.
+    When ``allow_missing`` is True (default), missing values (NaN/None) are preserved
+    and NOT converted to 0. When False, missing and blank values are rejected.
     """
-    if column not in df.columns:
+    if column not in df.columns or _has_duplicate_column(df, column):
         return []
     errors: list[str] = []
     series = df[column]
-    coerced = pd.to_numeric(series, errors="coerce")
 
-    invalid_mask = series.notna() & coerced.isna()
+    bool_mask = _boolean_mask(series)
+    if bool_mask.any():
+        bad_rows = list(df.index[bool_mask])
+        errors.append(
+            f"[{dataset_name}] Column '{column}' has boolean value(s) at row(s): {bad_rows}"
+        )
+
+    blank_mask = series.map(lambda v: isinstance(v, str) and not v.strip()).astype(bool)
+    if not allow_missing:
+        missing_mask = series.isna() | blank_mask
+        if missing_mask.any():
+            bad_rows = list(df.index[missing_mask])
+            errors.append(
+                f"[{dataset_name}] Column '{column}' has missing value(s) at row(s): {bad_rows}"
+            )
+
+    if pd.api.types.is_bool_dtype(series):
+        return errors
+
+    sanitized = series.mask(bool_mask, np.nan) if bool_mask.any() else series
+    coerced = pd.to_numeric(sanitized, errors="coerce")
+
+    if allow_missing:
+        invalid_mask = series.notna() & ~bool_mask & coerced.isna()
+    else:
+        invalid_mask = series.notna() & ~bool_mask & ~blank_mask & coerced.isna()
     if invalid_mask.any():
         bad_rows = list(df.index[invalid_mask])
         errors.append(
             f"[{dataset_name}] Column '{column}' has non-numeric value(s) at row(s): {bad_rows}"
         )
 
-    valid_values = coerced.dropna()
-    if must_be_positive and (valid_values <= 0).any():
-        bad_rows = list(valid_values.index[valid_values <= 0])
+    non_finite_mask = coerced.notna() & ~np.isfinite(coerced)
+    if non_finite_mask.any():
+        bad_rows = list(df.index[non_finite_mask])
+        errors.append(
+            f"[{dataset_name}] Column '{column}' has non-finite value(s) at row(s): {bad_rows}"
+        )
+
+    finite_values = coerced.where(np.isfinite(coerced)).dropna()
+    if must_be_positive and (finite_values <= 0).any():
+        bad_rows = list(finite_values.index[finite_values <= 0])
         errors.append(
             f"[{dataset_name}] Column '{column}' must be > 0; invalid at row(s): {bad_rows}"
         )
-    elif not allow_negative and (valid_values < 0).any():
-        bad_rows = list(valid_values.index[valid_values < 0])
+    elif not allow_negative and (finite_values < 0).any():
+        bad_rows = list(finite_values.index[finite_values < 0])
         errors.append(
             f"[{dataset_name}] Column '{column}' must be >= 0; invalid at row(s): {bad_rows}"
+        )
+
+    if max_value is not None and (finite_values > max_value).any():
+        bad_rows = list(finite_values.index[finite_values > max_value])
+        bound_label = int(max_value) if float(max_value).is_integer() else max_value
+        errors.append(
+            f"[{dataset_name}] Column '{column}' must be <= {bound_label}; "
+            f"invalid at row(s): {bad_rows}"
         )
 
     return errors
 
 
-def validate_food_composition(df: pd.DataFrame) -> pd.DataFrame:
-    """Validate a food composition DataFrame while preserving missing nutrient values."""
-    schema = FOOD_COMPOSITION_SCHEMA
+def validate_schema_numeric_columns(df: pd.DataFrame, schema: CsvSchema) -> list[str]:
+    """Validate all numeric columns and bounds declared on a CsvSchema."""
     errors: list[str] = []
-    errors.extend(validate_required_columns(df, schema))
-    errors.extend(validate_no_duplicates(df, schema))
-    errors.extend(validate_food_states(df, schema))
-
-    # Validate explicit numeric column(s)
-    if "edible_portion" in df.columns:
+    upper_bounds = dict(schema.upper_bounded_columns)
+    for col in schema.numeric_columns:
+        must_be_positive = col in schema.strictly_positive_columns
+        allow_negative = (col not in schema.non_negative_columns) and not must_be_positive
+        allow_missing = col in schema.nullable_numeric_columns
         errors.extend(
             validate_numeric_column(
-                df, "edible_portion", schema.name, allow_negative=False, must_be_positive=True
+                df,
+                col,
+                schema.name,
+                allow_negative=allow_negative,
+                must_be_positive=must_be_positive,
+                allow_missing=allow_missing,
+                max_value=upper_bounds.get(col),
             )
         )
-        coerced_ep = pd.to_numeric(df["edible_portion"], errors="coerce")
-        gt_one = coerced_ep.dropna() > 1
-        if gt_one.any():
-            errors.append(
-                f"[{schema.name}] Column 'edible_portion' must be <= 1; "
-                f"invalid at row(s): {list(gt_one.index[gt_one])}"
-            )
+    return errors
+
+
+def validate_food_composition(
+    df: pd.DataFrame,
+    *,
+    metadata_columns: Collection[str] | None = None,
+) -> pd.DataFrame:
+    """Validate a food composition DataFrame while preserving missing nutrients and text metadata.
+
+    Parameters
+    ----------
+    df:
+        Food composition table to validate.
+    metadata_columns:
+        Optional additional text metadata column names to exclude from numeric nutrient
+        validation (combined with ``FOOD_COMPOSITION_SCHEMA.metadata_columns``).
+    """
+    schema = FOOD_COMPOSITION_SCHEMA
+    errors: list[str] = []
+
+    dup_cols = _duplicate_column_names(df)
+    if dup_cols:
+        errors.append(f"[{schema.name}] Duplicate column name(s): {', '.join(dup_cols)}")
+
+    errors.extend(validate_required_columns(df, schema))
+    errors.extend(validate_required_string_columns(df, schema))
+    errors.extend(validate_no_duplicates(df, schema))
+    errors.extend(validate_food_states(df, schema))
+    errors.extend(validate_schema_numeric_columns(df, schema))
 
     # Validate optional explicit nutrient_basis column when present
-    if "nutrient_basis" in df.columns:
+    if "nutrient_basis" in df.columns and not _has_duplicate_column(df, "nutrient_basis"):
         for idx, raw_basis in df["nutrient_basis"].items():
-            if pd.isna(raw_basis) or _normalize_text(raw_basis) not in ALLOWED_NUTRIENT_BASES:
+            if _is_missing_or_blank(raw_basis) or (
+                _normalize_text(raw_basis) not in ALLOWED_NUTRIENT_BASES
+            ):
                 errors.append(
                     f"[{schema.name}] Row {idx}: invalid 'nutrient_basis' {raw_basis!r}; "
                     f"expected one of {sorted(ALLOWED_NUTRIENT_BASES)}."
                 )
 
-    # Any extra columns are treated as nutrient columns (must be numeric where present, NaN preserved)
-    excluded = set(schema.required_columns) | {"edible_portion", "nutrient_basis"}
-    nutrient_cols = [c for c in df.columns if c not in excluded]
+    # Separate optional metadata text columns from numeric nutrient columns
+    effective_metadata = set(schema.metadata_columns)
+    if metadata_columns is not None:
+        effective_metadata.update(metadata_columns)
+    excluded = (
+        set(schema.required_columns)
+        | set(schema.numeric_columns)
+        | {"nutrient_basis"}
+        | effective_metadata
+    )
+    nutrient_cols = [
+        c for c in df.columns if c not in excluded and not _has_duplicate_column(df, c)
+    ]
     for col in nutrient_cols:
         errors.extend(validate_numeric_column(df, col, schema.name, allow_negative=False))
 
@@ -153,7 +308,8 @@ def validate_food_composition(df: pd.DataFrame) -> pd.DataFrame:
 
     # Return a copy with numeric columns parsed as floats, preserving NaN as NaN
     result = df.copy()
-    for col in nutrient_cols + (["edible_portion"] if "edible_portion" in result.columns else []):
+    schema_numeric_cols = [c for c in schema.numeric_columns if c in result.columns]
+    for col in schema_numeric_cols + nutrient_cols:
         result[col] = pd.to_numeric(result[col], errors="raise")
     return result
 
@@ -162,18 +318,23 @@ def validate_market_prices(df: pd.DataFrame) -> pd.DataFrame:
     """Validate a market prices DataFrame."""
     schema = MARKET_PRICE_SCHEMA
     errors: list[str] = []
+
+    dup_cols = _duplicate_column_names(df)
+    if dup_cols:
+        errors.append(f"[{schema.name}] Duplicate column name(s): {', '.join(dup_cols)}")
+
     errors.extend(validate_required_columns(df, schema))
+    errors.extend(validate_required_string_columns(df, schema))
     errors.extend(validate_no_duplicates(df, schema))
     errors.extend(validate_food_states(df, schema))
-    errors.extend(validate_numeric_column(df, "price_bdt", schema.name, allow_negative=False))
-    errors.extend(validate_numeric_column(df, "unit_quantity", schema.name, must_be_positive=True))
+    errors.extend(validate_schema_numeric_columns(df, schema))
 
     if errors:
         raise DataValidationError(errors)
 
     result = df.copy()
-    result["price_bdt"] = pd.to_numeric(result["price_bdt"], errors="raise")
-    result["unit_quantity"] = pd.to_numeric(result["unit_quantity"], errors="raise")
+    for col in schema.numeric_columns:
+        result[col] = pd.to_numeric(result[col], errors="raise")
     return result
 
 
@@ -181,20 +342,30 @@ def validate_nutrient_requirements(df: pd.DataFrame) -> pd.DataFrame:
     """Validate a nutrient requirements DataFrame."""
     schema = NUTRIENT_REQUIREMENT_SCHEMA
     errors: list[str] = []
-    errors.extend(validate_required_columns(df, schema))
-    errors.extend(validate_no_duplicates(df, schema))
-    errors.extend(validate_numeric_column(df, "min_daily", schema.name, allow_negative=False))
-    errors.extend(validate_numeric_column(df, "max_daily", schema.name, allow_negative=False))
 
-    if "min_daily" in df.columns and "max_daily" in df.columns and not errors:
-        min_vals = pd.to_numeric(df["min_daily"], errors="coerce")
-        max_vals = pd.to_numeric(df["max_daily"], errors="coerce")
-        both_missing = min_vals.isna() & max_vals.isna()
+    dup_cols = _duplicate_column_names(df)
+    if dup_cols:
+        errors.append(f"[{schema.name}] Duplicate column name(s): {', '.join(dup_cols)}")
+
+    errors.extend(validate_required_columns(df, schema))
+    errors.extend(validate_required_string_columns(df, schema))
+    errors.extend(validate_no_duplicates(df, schema))
+    errors.extend(validate_schema_numeric_columns(df, schema))
+
+    if (
+        "min_daily" in df.columns
+        and "max_daily" in df.columns
+        and not _has_duplicate_column(df, "min_daily")
+        and not _has_duplicate_column(df, "max_daily")
+    ):
+        both_missing = df["min_daily"].isna() & df["max_daily"].isna()
         if both_missing.any():
             errors.append(
                 f"[{schema.name}] At least one of 'min_daily' or 'max_daily' must be provided; "
                 f"both missing at row(s): {list(df.index[both_missing])}"
             )
+        min_vals = _extract_finite_numeric(df["min_daily"])
+        max_vals = _extract_finite_numeric(df["max_daily"])
         bad_bounds = min_vals.notna() & max_vals.notna() & (max_vals < min_vals)
         if bad_bounds.any():
             errors.append(
@@ -206,8 +377,8 @@ def validate_nutrient_requirements(df: pd.DataFrame) -> pd.DataFrame:
         raise DataValidationError(errors)
 
     result = df.copy()
-    result["min_daily"] = pd.to_numeric(result["min_daily"], errors="raise")
-    result["max_daily"] = pd.to_numeric(result["max_daily"], errors="raise")
+    for col in schema.numeric_columns:
+        result[col] = pd.to_numeric(result[col], errors="raise")
     return result
 
 
@@ -215,6 +386,8 @@ def validate_unit_compatibility(food_df: pd.DataFrame, price_df: pd.DataFrame) -
     """Verify matching (food_id, state) entries do not mix incompatible unit families.
 
     Matching normalizes food_id (stripped) and state (stripped + lowercased).
+    Rows with missing/blank food_id or state are ignored so missing values never
+    match as the literal string ``"nan"``.
     Returns a list of warning strings when an unknown/custom unit is paired with
     a known physical unit or another unknown unit so uncertainty is exposed clearly.
     """
@@ -222,12 +395,14 @@ def validate_unit_compatibility(food_df: pd.DataFrame, price_df: pd.DataFrame) -
     warnings: list[str] = []
 
     left = food_df[["food_id", "state", "basis_unit"]].copy()
-    left["_id"] = left["food_id"].astype(str).str.strip()
-    left["_state"] = left["state"].map(_normalize_text)
+    left["_id"] = left["food_id"].map(lambda v: _normalize_key_value("food_id", v))
+    left["_state"] = left["state"].map(lambda v: _normalize_key_value("state", v))
+    left = left.dropna(subset=["_id", "_state"])
 
     right = price_df[["food_id", "state", "unit"]].copy()
-    right["_id"] = right["food_id"].astype(str).str.strip()
-    right["_state"] = right["state"].map(_normalize_text)
+    right["_id"] = right["food_id"].map(lambda v: _normalize_key_value("food_id", v))
+    right["_state"] = right["state"].map(lambda v: _normalize_key_value("state", v))
+    right = right.dropna(subset=["_id", "_state"])
 
     merged = left.merge(right, on=["_id", "_state"], how="inner", suffixes=("_comp", "_price"))
     for _, row in merged.iterrows():
