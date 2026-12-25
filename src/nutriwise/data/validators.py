@@ -382,24 +382,50 @@ def validate_nutrient_requirements(df: pd.DataFrame) -> pd.DataFrame:
     return result
 
 
-def validate_unit_compatibility(food_df: pd.DataFrame, price_df: pd.DataFrame) -> list[str]:
-    """Verify matching (food_id, state) entries do not mix incompatible unit families.
+def _inspect_unit_compatibility(
+    food_df: pd.DataFrame, price_df: pd.DataFrame
+) -> tuple[list[str], list[str]]:
+    """Return (errors, warnings) for unit compatibility across matching (food_id, state) rows.
 
     Matching normalizes food_id (stripped) and state (stripped + lowercased).
     Rows with missing/blank food_id or state are ignored so missing values never
     match as the literal string ``"nan"``.
-    Returns a list of warning strings when an unknown/custom unit is paired with
-    a known physical unit or another unknown unit so uncertainty is exposed clearly.
     """
+    required_food = ("food_id", "state", "basis_unit")
+    required_price = ("food_id", "state", "unit")
+    schema_errors: list[str] = []
+    missing_food = [col for col in required_food if col not in food_df.columns]
+    if missing_food:
+        schema_errors.append(
+            f"[food_composition] Missing required columns: {', '.join(missing_food)}"
+        )
+    missing_price = [col for col in required_price if col not in price_df.columns]
+    if missing_price:
+        schema_errors.append(
+            f"[market_prices] Missing required columns: {', '.join(missing_price)}"
+        )
+    dup_food = [col for col in required_food if _has_duplicate_column(food_df, col)]
+    if dup_food:
+        schema_errors.append(
+            f"[food_composition] Duplicate column name(s): {', '.join(dup_food)}"
+        )
+    dup_price = [col for col in required_price if _has_duplicate_column(price_df, col)]
+    if dup_price:
+        schema_errors.append(
+            f"[market_prices] Duplicate column name(s): {', '.join(dup_price)}"
+        )
+    if schema_errors:
+        raise DataValidationError(schema_errors)
+
     errors: list[str] = []
     warnings: list[str] = []
 
-    left = food_df[["food_id", "state", "basis_unit"]].copy()
+    left = food_df[list(required_food)].copy()
     left["_id"] = left["food_id"].map(lambda v: _normalize_key_value("food_id", v))
     left["_state"] = left["state"].map(lambda v: _normalize_key_value("state", v))
     left = left.dropna(subset=["_id", "_state"])
 
-    right = price_df[["food_id", "state", "unit"]].copy()
+    right = price_df[list(required_price)].copy()
     right["_id"] = right["food_id"].map(lambda v: _normalize_key_value("food_id", v))
     right["_state"] = right["state"].map(lambda v: _normalize_key_value("state", v))
     right = right.dropna(subset=["_id", "_state"])
@@ -408,6 +434,12 @@ def validate_unit_compatibility(food_df: pd.DataFrame, price_df: pd.DataFrame) -
     for _, row in merged.iterrows():
         comp_unit = row["basis_unit"]
         price_unit = row["unit"]
+        if _is_missing_or_blank(comp_unit) or _is_missing_or_blank(price_unit):
+            errors.append(
+                f"Missing unit for ({row['_id']!r}, {row['_state']!r}): "
+                f"composition uses {comp_unit!r}, market price uses {price_unit!r}."
+            )
+            continue
         comp_family = UNIT_FAMILIES.get(_normalize_text(comp_unit))
         price_family = UNIT_FAMILIES.get(_normalize_text(price_unit))
         if comp_family and price_family:
@@ -423,6 +455,19 @@ def validate_unit_compatibility(food_df: pd.DataFrame, price_df: pd.DataFrame) -
                 f"composition uses {comp_unit!r} ({comp_family or 'custom/unknown'}), "
                 f"market price uses {price_unit!r} ({price_family or 'custom/unknown'})."
             )
+    return errors, warnings
+
+
+def validate_unit_compatibility(food_df: pd.DataFrame, price_df: pd.DataFrame) -> list[str]:
+    """Verify matching (food_id, state) entries do not mix incompatible unit families.
+
+    Matching normalizes food_id (stripped) and state (stripped + lowercased).
+    Rows with missing/blank food_id or state are ignored so missing values never
+    match as the literal string ``"nan"``.
+    Returns a list of warning strings when an unknown/custom unit is paired with
+    a known physical unit or another unknown unit so uncertainty is exposed clearly.
+    """
+    errors, warnings = _inspect_unit_compatibility(food_df, price_df)
     if errors:
         raise DataValidationError(errors)
     return warnings
